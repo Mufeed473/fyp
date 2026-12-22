@@ -87,7 +87,11 @@ export default function IDE({ user, token, onLogout }) {
 
   useEffect(() => {
     return () => {
-      if (wsRef.current) wsRef.current.close();
+      if (wsRef.current) {
+        wsRef.current.onclose = null;
+        wsRef.current.onerror = null;
+        wsRef.current.close();
+      }
     };
   }, []);
 
@@ -483,12 +487,50 @@ export default function IDE({ user, token, onLogout }) {
 
     if (wsRef.current) {
       wsRef.current.onclose = null;
+      wsRef.current.onerror = null;
       wsRef.current.close();
     }
 
     const allFilesMap = Object.fromEntries(
       Object.entries(files).map(([name, fileObj]) => [name, fileObj.content])
     );
+    const fileCode = files[fileToRun].content;
+    const fileLang = files[fileToRun].language || detectLanguage(fileToRun);
+
+    let receivedAnyMessage = false;
+    let fallbackRunning = false;
+
+    const runHttpFallback = async () => {
+      if (fallbackRunning) return;
+      fallbackRunning = true;
+      try {
+        const res = await fetch(`${API_BASE}/execute`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            code: fileCode,
+            language: fileLang,
+            active_file: fileToRun,
+            files: allFilesMap,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setTerminalOutput((prev) => prev + `\n[Execute Error] ${data.detail || res.statusText}\n`);
+          return;
+        }
+        if (data.output) setTerminalOutput((prev) => prev + data.output);
+        if (data.error) setTerminalOutput((prev) => prev + `\n${data.error}\n`);
+        setTerminalOutput((prev) => prev + `\n[Process exited with code 0]\n`);
+      } catch (err) {
+        setTerminalOutput((prev) => prev + `\n[Execute Fallback Error] ${err.message}\n`);
+      } finally {
+        setRunningState(false);
+      }
+    };
 
     setTerminalOutput((prev) => prev + `\n> ${getRunDisplayCommand(fileToRun)}\n`);
     setRunningState(true);
@@ -500,12 +542,13 @@ export default function IDE({ user, token, onLogout }) {
       ws.send(JSON.stringify({
         type: 'run',
         activeFile: fileToRun,
-        code: files[fileToRun].content,
+        code: fileCode,
         files: allFilesMap,
       }));
     };
 
     ws.onmessage = (event) => {
+      receivedAnyMessage = true;
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === 'output' || msg.type === 'error') {
@@ -521,18 +564,20 @@ export default function IDE({ user, token, onLogout }) {
     };
 
     ws.onerror = () => {
-      setTerminalOutput(
-        (prev) =>
-          prev +
-          `\n[Terminal WebSocket Error] Ensure FastAPI backend is running on ${API_ORIGIN}.\n`
-      );
-      setRunningState(false);
+      if (wsRef.current === ws) {
+        wsRef.current = null;
+      }
+      runHttpFallback();
     };
 
     ws.onclose = () => {
-      setRunningState(false);
       if (wsRef.current === ws) {
         wsRef.current = null;
+      }
+      if (!receivedAnyMessage) {
+        runHttpFallback();
+      } else {
+        setRunningState(false);
       }
     };
   };
